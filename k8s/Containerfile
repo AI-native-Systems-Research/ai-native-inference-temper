@@ -1,0 +1,22 @@
+FROM node:22.16.0-bookworm-slim AS node
+FROM docker.io/vllm/vllm-openai@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+COPY --from=node /usr/local/ /usr/local/
+USER root
+ARG SOURCE_COMMIT
+RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client curl ca-certificates build-essential \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://mirror.openshift.com/pub/openshift-v4/clients/ocp/4.21.16/openshift-client-linux.tar.gz \
+    | tar -xz -C /usr/local/bin oc
+RUN npm install -g @openai/codex@0.140.0 opencode-ai@1.18.35 \
+    && find /usr/local/lib/node_modules/opencode-ai -type f -path '*/bin/opencode' -exec cp {} /usr/local/bin/opencode-native \; \
+    && test -x /usr/local/bin/opencode-native
+COPY vendor/vllm-replay /opt/vllm-replay
+RUN python3 -m pip install --no-cache-dir /opt/vllm-replay \
+    'aiohttp==3.14.3' 'numpy>=2.3,<3' 'swebench==3.0.15' 'datasets>=3,<5' 'docker>=7,<8'
+COPY pyproject.toml README.md /opt/canary/
+COPY src /opt/canary/src
+COPY web/dist /opt/canary/web/dist
+RUN python3 -m pip install --no-deps --no-cache-dir -e /opt/canary
+ENV CANARY_SOURCE_COMMIT=$SOURCE_COMMIT PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 VLLM_NO_USAGE_STATS=1
+WORKDIR /opt/canary
+ENTRYPOINT ["python3", "-m", "canary_vllm.cli"]

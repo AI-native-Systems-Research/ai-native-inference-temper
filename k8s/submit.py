@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canary_vllm.claude_chat import add_research_backend_options
 from canary_vllm.config import CODEX_MODEL, Policy
 from canary_vllm.hardware import GPU_KINDS
 from canary_vllm.kubernetes_api import runtime_environment
@@ -35,6 +36,7 @@ for name in ("auth.json", "config.toml"):
         shutil.copyfile(source, destination)
         os.chmod(destination, 0o600)
 """
+CLAUDE_SECRET_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
 
 
 def name(value):
@@ -79,6 +81,7 @@ def job(
     cpu, memory = {
         "production": ("4", "16Gi"),
         "research": ("4", "16Gi"),
+        "research-preflight": ("1", "1Gi"),
         "workload": ("8", "32Gi"),
         "a": ("8", "64Gi"),
         "b": ("8", "64Gi"),
@@ -139,7 +142,7 @@ def job(
                 {"name": "codex-home", "mountPath": "/codex-home"}
             )
             pod["containers"][0]["env"].append({"name": "CODEX_HOME", "value": "/codex-home"})
-        else:
+        elif secret:
             pod["containers"][0]["env"].append(
                 {
                     "name": "OPENAI_API_KEY",
@@ -177,6 +180,14 @@ def job(
 
 def manifests(args):
     namespace, run_id = name(args.namespace), name(args.run_id)
+    claude = getattr(args, "research_backend", "codex") == "claude-code"
+    research_secret = getattr(args, "claude_secret", None) if claude else args.codex_secret
+    if not research_secret or (claude and not getattr(args, "claude_model", None)):
+        raise ValueError(
+            "Claude Code requires --claude-model and --claude-secret"
+            if claude
+            else "Codex requires --codex-secret"
+        )
     policy = Policy(live_rps=getattr(args, "live_rps", 0.8))
     policy.validate_live()
     if not re.fullmatch(r"[0-9a-f]{40}", args.source_commit):
@@ -248,7 +259,55 @@ def manifests(args):
         "failureThreshold": 3,
         "timeoutSeconds": 3,
     }
-    research_command = base + ["research", *common, "--codex-model", args.codex_model]
+    research_command = base + ["research", *common]
+    claude_env = []
+    probe = []
+    if claude:
+        claude_env = [
+            {
+                "name": key,
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": research_secret,
+                        "key": key,
+                        "optional": True,
+                    }
+                },
+            }
+            for key in CLAUDE_SECRET_KEYS
+        ]
+        research_command += [
+            "--research-backend",
+            "claude-code",
+            "--claude-binary",
+            args.claude_binary,
+            "--claude-model",
+            args.claude_model,
+            "--claude-home",
+            str(getattr(args, "claude_home", None) or "/tmp/canary-claude"),
+        ]
+        check = job(
+            namespace,
+            run_id,
+            "research-preflight",
+            args.image,
+            [
+                "python3",
+                "-m",
+                "canary_vllm.claude_preflight",
+                "--binary",
+                args.claude_binary,
+                "--model",
+                args.claude_model,
+            ],
+            args.pvc,
+            env=[*env, *claude_env],
+        )
+        check["spec"]["activeDeadlineSeconds"] = 150
+        check["spec"]["template"]["spec"]["automountServiceAccountToken"] = False
+        probe.append(check)
+    else:
+        research_command += ["--codex-model", args.codex_model]
     if getattr(args, "notes_remote", None):
         research_command += ["--notes-remote", args.notes_remote]
     if not getattr(args, "auto_publish", True):
@@ -262,14 +321,15 @@ def manifests(args):
         args.pvc,
         env=[
             *env,
+            *claude_env,
             {"name": "CANARY_K8S_NAMESPACE", "value": namespace},
             {"name": "CANARY_K8S_IMAGE", "value": args.image},
             {"name": "CANARY_K8S_PVC", "value": args.pvc},
             {"name": "CANARY_K8S_MOUNT_PATH", "value": "/canary"},
             {"name": "CANARY_K8S_GPU_SELECTOR", "value": json.dumps(selector)},
         ],
-        secret=args.codex_secret,
-        auth_mode=getattr(args, "codex_auth_mode", "api-key"),
+        secret=None if claude else research_secret,
+        auth_mode="api-key" if claude else getattr(args, "codex_auth_mode", "api-key"),
     )
     native_workload = getattr(args, "workload_runtime", "docker") == "kubernetes"
     if getattr(args, "git_secret", None):
@@ -509,6 +569,7 @@ def manifests(args):
         policy_map,
         workload_service,
         service_manifest,
+        *probe,
         workload,
         *serving_sets,
         production,
@@ -565,6 +626,14 @@ def preflight(args):
         or "ReadWriteMany" not in claim["spec"]["accessModes"]
     ):
         raise RuntimeError("The run requires a bound ReadWriteMany PVC")
+    if getattr(args, "research_backend", "codex") == "claude-code":
+        secret = json.loads(oc(args.namespace, "get", "secret", args.claude_secret, "-o", "json"))
+        data = secret.get("data", {})
+        if sum(bool(data.get(key)) for key in CLAUDE_SECRET_KEYS[:2]) != 1:
+            raise RuntimeError(
+                "Claude Secret needs exactly one of ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"
+            )
+        return
     secret = json.loads(oc(args.namespace, "get", "secret", args.codex_secret, "-o", "json"))
     key = (
         "auth.json"
@@ -601,11 +670,40 @@ def create(args, documents):
             }
         )
         save_receipt(args, created)
+        return metadata["uid"]
 
     for item in documents:
         if item["kind"] in ("Job", "StatefulSet"):
             continue
         create_owned(item)
+    probe = next(
+        (
+            item
+            for item in documents
+            if item["kind"] == "Job"
+            and item["metadata"]["labels"]["canary-role"] == "research-preflight"
+        ),
+        None,
+    )
+    if probe is not None:
+        probe_uid = create_owned(probe)
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            observed = json.loads(
+                oc(args.namespace, "get", "job", probe["metadata"]["name"], "-o", "json")
+            )
+            if observed.get("metadata", {}).get("uid") != probe_uid:
+                raise RuntimeError(
+                    "Claude Code preflight Job was replaced; no serving GPUs were requested"
+                )
+            status = observed.get("status", {})
+            if status.get("succeeded"):
+                break
+            if status.get("failed"):
+                raise RuntimeError("Claude Code preflight failed; no serving GPUs were requested")
+            time.sleep(2)
+        else:
+            raise RuntimeError("Claude Code preflight timed out; no serving GPUs were requested")
     workload_document = next(
         item
         for item in documents
@@ -649,7 +747,7 @@ def create(args, documents):
         if item["kind"] == "StatefulSet":
             create_owned(item)
     for item in documents:
-        if item["kind"] == "Job" and item is not workload_document:
+        if item["kind"] == "Job" and item is not workload_document and item is not probe:
             create_owned(item)
     return created
 
@@ -678,7 +776,8 @@ def main():
     parser.add_argument(
         "--pvc", required=True, help="Existing ReadWriteMany claim in the namespace"
     )
-    parser.add_argument("--codex-secret", required=True, help="Existing secret with OPENAI_API_KEY")
+    parser.add_argument("--codex-secret", help="Existing Codex credential Secret")
+    parser.add_argument("--claude-secret", help="Existing Claude credential Secret")
     parser.add_argument(
         "--git-secret",
         help="Optional note-repository deploy key Secret with id_ed25519 and trusted known_hosts",
@@ -694,6 +793,7 @@ def main():
     parser.add_argument("--benchmark-manifest", required=True, help="Pinned tasks path inside PVC")
     parser.add_argument("--opencode-binary", required=True, help="Pinned binary path inside PVC")
     parser.add_argument("--codex-model", default=CODEX_MODEL)
+    add_research_backend_options(parser)
     parser.add_argument(
         "--live-rps",
         type=float,

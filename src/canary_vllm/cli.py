@@ -17,6 +17,7 @@ from aiohttp import web
 
 from .api import application
 from .artifacts import Journal, RunLock, atomic_json, read_json
+from .claude_chat import add_research_backend_options
 from .codex_research import CODEX_MODEL, run_codex_research
 from .config import MODEL_PATH, Policy
 from .engine import (
@@ -101,6 +102,7 @@ def parser():
     p.add_argument("--codex-binary", default="codex")
     p.add_argument("--resume", action="store_true", help="Resume stopped standalone research")
     p.add_argument("--codex-model", default=CODEX_MODEL, help="Model for the Codex researcher")
+    add_research_backend_options(p)
     p.add_argument(
         "--no-auto-publish",
         dest="auto_publish",
@@ -447,6 +449,20 @@ async def serve(args):
 
 
 async def standalone_research(args):
+    claude = args.research_backend == "claude-code"
+    model = args.claude_model if claude else args.codex_model
+    if claude and not model:
+        raise ValueError("--claude-model is required with --research-backend claude-code")
+    claude_home = None
+    if claude:
+        claude_home = (
+            (
+                args.claude_home
+                or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+            )
+            .expanduser()
+            .resolve()
+        )
     if args.notes_remote:
         os.environ["CANARY_NOTES_REMOTE"] = args.notes_remote
     root = args.run_dir.resolve()
@@ -454,12 +470,14 @@ async def standalone_research(args):
         raise RuntimeError("--resume is not supported with --loop")
     lock = RunLock(root, "research")
     state = read_json(root / "research.json", None)
-    threaded = (state or {}).get("thread_id") or (root / "codex-thread.json").exists()
+    thread_file = root / ("claude-session.json" if claude else "codex-thread.json")
+    threaded = (state or {}).get("thread_id") or thread_file.exists()
     if not args.resume and any(
         (root / name).exists()
         for name in (
             "research.json",
             "codex-thread.json",
+            "claude-session.json",
             "research-workspace",
             "research-complete.json",
         )
@@ -511,12 +529,15 @@ async def standalone_research(args):
                     session,
                     policy,
                     provenance,
-                    binary=args.codex_binary,
+                    binary=args.claude_binary if claude else args.codex_binary,
                     codex_model=args.codex_model,
                     continuous=args.loop,
                     auto_publish=args.auto_publish,
                     runtime=args.runtime,
                     resume=args.resume,
+                    backend=args.research_backend,
+                    claude_model=args.claude_model,
+                    claude_home=claude_home,
                 )
             finally:
                 await engine.stop()
@@ -529,7 +550,7 @@ async def standalone_research(args):
                 {
                     "status": "stopped" if isinstance(exc, asyncio.CancelledError) else "failed",
                     "error": f"Resume failed: {type(exc).__name__}: {exc}",
-                    "model": args.codex_model,
+                    "model": model,
                     "time": time.time(),
                 },
             )
@@ -540,13 +561,14 @@ async def standalone_research(args):
             error="Research stopped by operator signal"
             if stopped
             else f"{type(exc).__name__}: {exc}",
-            model=args.codex_model,
+            model=model,
+            backend=args.research_backend,
             updated_at=time.time(),
         )
         atomic_json(root / "research.json", state)
         atomic_json(
             root / "research-complete.json",
-            {"status": state["status"], "model": args.codex_model, "time": time.time()},
+            {"status": state["status"], "model": model, "time": time.time()},
         )
         raise
     finally:

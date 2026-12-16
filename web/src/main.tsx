@@ -1192,12 +1192,18 @@ function App() {
                   </span>
                   <div>
                     <h2>
-                      {isSim ? "Simulated researcher" : "Astra researcher"}
+                      {isSim
+                        ? "Simulated researcher"
+                        : research.backend === "claude-code"
+                          ? "Claude Code researcher"
+                          : "Astra researcher"}
                     </h2>
                     <span>
                       {isSim
                         ? "Adaptive fixture for local testing"
-                        : `Codex · ${research.model || "gpt-6-astra"}`}
+                        : research.backend === "claude-code"
+                          ? `Claude Code · ${research.model}`
+                          : `Codex · ${research.model || "gpt-6-astra"}`}
                     </span>
                   </div>
                   <span className="gpu-limit">≤1 GPU</span>

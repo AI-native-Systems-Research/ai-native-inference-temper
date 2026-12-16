@@ -56,10 +56,16 @@ class ResearchLab:
         auto_publish=True,
         codex_model=CODEX_MODEL,
         scheduler="lsf",
+        backend="codex",
+        claude_model=None,
+        claude_home=None,
     ):
         self.auto_publish = auto_publish
         self.scheduler = scheduler
         self.codex_model = codex_model
+        self.backend = backend
+        self.claude_model = claude_model
+        self.claude_home = claude_home
         self.root, self.engine, self.session, self.policy, self.provenance = (
             root,
             engine,
@@ -75,8 +81,9 @@ class ResearchLab:
         self.round_id = 1
         self.baseline_checks = None
         self.state = {
-            "mode": "Codex",
-            "model": self.codex_model,
+            "mode": "Claude Code" if self.backend == "claude-code" else "Codex",
+            "backend": self.backend,
+            "model": self.model,
             "status": "starting",
             "direction": "Measure the baseline",
             "hypothesis": "Establish a trusted reference before the agent begins.",
@@ -92,16 +99,27 @@ class ResearchLab:
         self.engine.on_progress = self.progress
         self.seen_bundles = set()
 
+    @property
+    def model(self):
+        return self.claude_model if self.backend == "claude-code" else self.codex_model
+
+    @property
+    def thread_file(self):
+        return self.root / (
+            "claude-session.json" if self.backend == "claude-code" else "codex-thread.json"
+        )
+
     def resume_identity(self):
         return {
-            "backend": "codex",
-            "model": self.codex_model,
+            "backend": self.backend,
+            "model": self.model,
             "model_path": str(Path(self.engine.model_path).resolve()),
             "workspace": str(self.workspace.resolve()),
             "policy": self.policy.as_dict(),
             "provenance": self.provenance,
             "auto_publish": self.auto_publish,
             "scheduler": self.scheduler,
+            **({"claude_home": str(self.claude_home)} if self.backend == "claude-code" else {}),
         }
 
     def restore(self):
@@ -110,11 +128,10 @@ class ResearchLab:
             raise ResearchResumeError("Resume requires stopped or failed research without --loop")
         if digest(saved.get("resume_identity")) != digest(self.resume_identity()):
             raise ResearchResumeError(
-                "Saved research configuration differs from this run; resume needs the same model, "
+                "Saved research configuration differs from this run; resume needs the same backend, model, "
                 "workspace, policy, scheduler, source commit and runtime versions"
             )
-        thread = read_json(self.root / "codex-thread.json", {})
-        # codex-thread.json is written just before research.json records the thread.
+        thread = read_json(self.thread_file, {})
         saved.setdefault("thread_id", thread.get("thread_id"))
         if not thread.get("thread_id") or thread["thread_id"] != saved.get("thread_id"):
             raise ResearchResumeError("Saved researcher thread is missing or inconsistent")
@@ -411,7 +428,7 @@ class ResearchLab:
             "launch_kind": "bundle",
             "bundle_sha256": identity,
             "config": body.get("summary", {}),
-            "research_model": self.codex_model,
+            "research_model": self.model,
         }
         release_body.pop("id", None)
         release = {"id": digest(release_body), **release_body}
@@ -627,11 +644,20 @@ async def run_codex_research(
     codex_model=CODEX_MODEL,
     runtime="lsf",
     resume=False,
+    backend="codex",
+    claude_model=None,
+    claude_home=None,
 ):
-    if not shutil.which(binary):
+    if backend == "claude-code" and not claude_model:
+        raise ValueError("Claude Code requires an explicit model")
+    executable = shutil.which(binary)
+    if not executable:
         raise RuntimeError(
-            "Codex CLI is not installed on this execution host. Install it and authenticate before submitting the research job."
+            f"The {backend} CLI is not installed on this execution host. "
+            "Install it and authenticate before submitting the research job."
         )
+    if backend == "claude-code":
+        binary = str(Path(executable).resolve())
     if not shutil.which("git"):
         raise RuntimeError(
             "Git must be installed in the CPU research runtime before GPU experiments"
@@ -656,6 +682,9 @@ async def run_codex_research(
         auto_publish=auto_publish,
         codex_model=codex_model,
         scheduler=runtime,
+        backend=backend,
+        claude_model=claude_model,
+        claude_home=claude_home,
     )
     if resume:
         lab.restore()
@@ -754,7 +783,7 @@ the writeup and call lab_client document --note-id ID --writeup writeup.json (no
 Missing documentation does not discard a measured candidate. E2E TPS is
 total output tokens divided by summed request latency, including prefill and queueing, compared with the current deployed baseline for that round. Aggregate server TPS is reported separately. Never publish an unmeasured win yourself.
 There is no prescribed sequence or allowed list of optimizations. Keep working throughout the allocation.
-User messages arrive directly in your Codex thread. Acknowledge guidance and explain your next step.
+User messages arrive in your research session. Acknowledge guidance and explain your next step.
 A candidate must receive explicit human approval before either production GPU loads it.
 When the user rejects a candidate, discard that idea; do not repackage the rejected code.
 Use lab_client traces to inspect sealed real traffic and lab_client replay --trace-id ID
@@ -788,13 +817,19 @@ If no valid win is found, report the real result. Never fabricate measurements o
         "TMPDIR": str(scratch),
         "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
     }
+    if claude_home is not None:
+        env["CLAUDE_CONFIG_DIR"] = str(claude_home)
+    lab.state["continuous"] = continuous
     final_status = "stopped"
     try:
-        from .codex_chat import CodexChat
+        if backend == "claude-code":
+            from .claude_chat import ClaudeChat as Chat
+        else:
+            from .codex_chat import CodexChat as Chat
 
         while True:
             try:
-                await CodexChat(lab).run(binary, env, prompt, continuous=continuous)
+                await Chat(lab).run(binary, env, prompt, continuous=continuous)
                 break
             except (RuntimeError, ConnectionError, asyncio.TimeoutError) as exc:
                 if not continuous:
@@ -823,5 +858,5 @@ If no valid win is found, report the real result. Never fabricate measurements o
                 lab.save()
                 atomic_json(
                     root / "research-complete.json",
-                    {"status": lab.state["status"], "model": lab.codex_model, "time": time.time()},
+                    {"status": lab.state["status"], "model": lab.model, "time": time.time()},
                 )

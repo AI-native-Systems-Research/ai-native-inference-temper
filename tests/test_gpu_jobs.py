@@ -53,6 +53,24 @@ def test_submission_receipt_reuses_id_without_duplicate_allocation(tmp_path, mon
     assert len(scheduler.calls) == 1
 
 
+def test_lsf_submissions_do_not_inherit_claude_configuration(tmp_path, monkeypatch):
+    scheduler = Scheduler()
+    monkeypatch.setattr("canary_vllm.gpu_jobs.subprocess.run", scheduler.run)
+    names = (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    )
+    for name in names:
+        monkeypatch.setenv(name, "private")
+    script = tmp_path / "worker.lsf"
+    script.write_text("reviewed script")
+    submit_script(script, tmp_path / "receipt.json")
+    assert not set(names).intersection(scheduler.environments[0])
+
+
 def test_ambiguous_submission_is_not_retried(tmp_path, monkeypatch):
     script, receipt = tmp_path / "job.lsf", tmp_path / "receipt.json"
     script.write_text("run")

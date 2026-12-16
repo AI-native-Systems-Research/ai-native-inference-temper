@@ -33,13 +33,13 @@ async def check_provider(binary, model, *, timeout=120):
                 read_succeeded = False
                 async with claude_process(
                     str(Path(executable).resolve()), model, root, env, tools="Read", persist=False
-                ) as process:
+                ) as (process, stdout):
                     await send_turn(
                         process,
                         f"Use Read on {fixture}, then reply with exactly its contents and nothing else.",
                         str(uuid4()),
                     )
-                    async for event in events(process):
+                    async for event in events(stdout):
                         if event["type"] in ("assistant", "result"):
                             check_result(event)
                         for block in content_blocks(event):

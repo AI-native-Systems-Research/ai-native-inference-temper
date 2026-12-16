@@ -353,6 +353,7 @@ def main():
         ]
     subprocess.run(
         auth_command,
+        cwd=repo if claude else None,
         env=auth_env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

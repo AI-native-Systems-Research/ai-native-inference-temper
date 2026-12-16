@@ -1,6 +1,9 @@
 import importlib.util
+import shutil
 import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,6 +34,73 @@ def test_claude_options_are_confined_to_the_lsf_research_role(tmp_path):
         assert ("private home" in script) == (role == "research")
         assert "/codex-home" not in script
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+
+def test_claude_preflight_resolves_relative_binary_from_research_repo(tmp_path, monkeypatch):
+    import runpy
+
+    launcher = Path(__file__).resolve().parents[1] / "lsf/submit.py"
+    main = runpy.run_path(str(launcher))["main"]
+    repo = tmp_path / "research-repo"
+    dashboard = repo / "web/dist/index.html"
+    dashboard.parent.mkdir(parents=True)
+    dashboard.touch()
+    relative_binary = "tools/claude"
+    provider_binary = repo / relative_binary
+    provider_binary.parent.mkdir()
+    provider_binary.touch()
+    manifest = tmp_path / "manifest"
+    manifest.mkdir()
+    (manifest / "tasks.json").write_text('{"runtime_host":"cpu.example"}')
+    setup = tmp_path / "setup.sh"
+    setup.touch()
+    opencode = tmp_path / "opencode"
+    opencode.touch()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(launcher),
+            "--repo",
+            str(repo),
+            "--runs",
+            str(tmp_path / "runs"),
+            "--env",
+            str(tmp_path / "venv"),
+            "--model-path",
+            "/model",
+            "--benchmark-manifest",
+            str(manifest),
+            "--opencode-binary",
+            str(opencode),
+            "--research-backend",
+            "claude-code",
+            "--claude-model",
+            "test-model",
+            "--claude-binary",
+            relative_binary,
+            "--research-env-setup",
+            str(setup),
+        ],
+    )
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=4 * 1024**3))
+    monkeypatch.setattr(
+        subprocess, "check_output", lambda cmd, **kwargs: "a" * 40 if cmd[1] == "rev-parse" else ""
+    )
+    probed = []
+
+    def run(command, *, cwd=None, **kwargs):
+        if "canary_vllm.claude_preflight" in command:
+            binary = command[command.index("--binary") + 1]
+            probed.append((Path(cwd or Path.cwd()) / binary).resolve())
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert main() == 0
+    assert probed == [provider_binary.resolve()]
+    research_script = next((tmp_path / "runs").glob("*/research.lsf")).read_text()
+    assert f"cd {repo}" in research_script
+    assert f"--claude-binary {relative_binary}" in research_script
 
 
 @pytest.mark.parametrize("host", ["cpu-001", "worker.team.example", "x"])

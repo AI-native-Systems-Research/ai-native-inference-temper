@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import signal
 import stat
 import sys
 from types import SimpleNamespace
@@ -16,7 +17,10 @@ SESSION_ID = "3afae175-d257-4e53-9e98-c9a49c31b8ed"
 FAKE_CLI = r"""
 import json
 import os
+import signal
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 session = "3afae175-d257-4e53-9e98-c9a49c31b8ed"
@@ -28,8 +32,28 @@ def send(kind, **data):
 
 for line in sys.stdin:
     turn = json.loads(line)
+    stalled = os.environ.get("FAKE_STALL")
+    detached = os.environ.get("FAKE_DETACHED_STDOUT")
+    if detached:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        helper = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(15)"],
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        Path("helper.pid").write_text(str(helper.pid))
     send("system", subtype="init")
-    send("user", uuid=turn["uuid"], message=turn["message"])
+    if stalled != "init":
+        transcript = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "fake-project" / f"{session}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        with transcript.open("a") as log:
+            record = {"type": "queue-operation"} if stalled == "metadata" else {"type": "user", "message": turn["message"]}
+            log.write(json.dumps(record) + "\n")
+    if stalled != "user":
+        send("user", uuid=turn["uuid"], message=turn["message"])
+    if stalled:
+        Path("stall-ready").touch()
+        time.sleep(15)
     if os.environ.get("FAKE_ERROR"):
         send("assistant", error=os.environ["FAKE_ERROR"])
         continue
@@ -37,6 +61,8 @@ for line in sys.stdin:
     send("assistant", message={"content": [{"type": "text", "text": "   "}]})
     send("assistant", message={"content": [{"type": "text", "text": "Saw fake-secret"}]})
     send("result", subtype="success", is_error=False)
+    if detached:
+        time.sleep(15)
 """
 
 
@@ -56,6 +82,7 @@ def chat_setup(tmp_path):
         root=tmp_path,
         workspace=tmp_path,
         thread_file=tmp_path / "claude-session.json",
+        env={"CLAUDE_CONFIG_DIR": str(tmp_path / "claude-home")},
         model="provider-model",
         lock=asyncio.Lock(),
         sync_round=Mock(),
@@ -69,7 +96,7 @@ def chat_setup(tmp_path):
 async def test_chat_reuses_session_and_keeps_trace_metadata_only(chat_setup):
     binary, lab, snapshots = chat_setup
     message(lab.root, "Please measure again")
-    env = {"ANTHROPIC_API_KEY": "fake-secret"}
+    env = {**lab.env, "ANTHROPIC_API_KEY": "fake-secret"}
     await ClaudeChat(lab).run(binary, env, "Start", continuous=False)
     assert read_json(lab.thread_file) == {"thread_id": SESSION_ID}
     assert [item["status"] for item in conversation(lab.root)] == ["turn_finished", "received"]
@@ -91,6 +118,44 @@ async def test_chat_reuses_session_and_keeps_trace_metadata_only(chat_setup):
     assert not lab.state["chat_available"]
 
 
+@pytest.mark.parametrize("stage", ["init", "metadata", "user"])
+async def test_chat_only_checkpoints_transcripts_with_a_saved_message(chat_setup, stage):
+    binary, lab, _ = chat_setup
+    task = asyncio.create_task(
+        ClaudeChat(lab).run(binary, {**lab.env, "FAKE_STALL": stage}, "Start", continuous=False)
+    )
+    try:
+        async with asyncio.timeout(4):
+            while not ((lab.root / "stall-ready").exists() and lab.state.get("chat_available")):
+                await asyncio.sleep(0.01)
+        assert not lab.thread_file.exists()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert lab.thread_file.exists() == (stage == "user")
+    assert lab.state.get("thread_id") == (SESSION_ID if stage == "user" else None)
+
+
+async def test_chat_reaps_claude_without_waiting_for_detached_stdout(chat_setup, monkeypatch):
+    binary, lab, _ = chat_setup
+    monkeypatch.setattr("canary_vllm.claude_chat.STOP_TIMEOUT", 0.15)
+    helper_record = lab.root / "helper.pid"
+    try:
+        async with asyncio.timeout(3):
+            await ClaudeChat(lab).run(
+                binary, {**lab.env, "FAKE_DETACHED_STDOUT": "yes"}, "Start", continuous=False
+            )
+        with pytest.raises(ProcessLookupError):
+            os.kill(int((lab.root / "child.pid").read_text()), 0)
+    finally:
+        if helper_record.exists():
+            try:
+                os.kill(int(helper_record.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 @pytest.mark.parametrize(
     ("failure", "error_type"),
     [("rate_limit", ConnectionError), ("authentication_failed", ValueError)],
@@ -101,7 +166,9 @@ async def test_chat_classifies_failures_and_does_not_replay_unconfirmed_guidance
     binary, lab, _ = chat_setup
     message(lab.root, "Do not send me twice")
     with pytest.raises(error_type, match="Claude Code"):
-        await ClaudeChat(lab).run(binary, {"FAKE_ERROR": failure}, "Start", continuous=False)
+        await ClaudeChat(lab).run(
+            binary, {**lab.env, "FAKE_ERROR": failure}, "Start", continuous=False
+        )
     assert conversation(lab.root)[0]["status"] == "delivery_unknown"
     assert not lab.state["chat_available"]
 
@@ -118,6 +185,6 @@ async def test_chat_reaps_subprocess_if_recording_fails(chat_setup, monkeypatch)
 
     monkeypatch.setattr("canary_vllm.claude_chat.update_message", update)
     with pytest.raises(OSError, match="run directory full"):
-        await ClaudeChat(lab).run(binary, {}, "Start", continuous=False)
+        await ClaudeChat(lab).run(binary, lab.env, "Start", continuous=False)
     with pytest.raises(ProcessLookupError):
         os.kill(int((lab.root / "child.pid").read_text()), 0)

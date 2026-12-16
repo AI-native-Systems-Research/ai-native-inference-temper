@@ -14,6 +14,9 @@ from uuid import UUID, uuid4
 from .artifacts import atomic_json, read_json
 from .interaction import conversation, message, update_message
 
+STOP_TIMEOUT = 5
+STREAM_LIMIT = 16 * 1024 * 1024
+
 
 def add_research_backend_options(parser):
     parser.add_argument("--research-backend", choices=("codex", "claude-code"), default="codex")
@@ -52,33 +55,43 @@ async def claude_process(binary, model, workspace, env, *, tools, session=None, 
         command += ["--resume", session]
     if not persist:
         command.append("--no-session-persistence")
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=workspace,
-        env={**env, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"},
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        limit=16 * 1024 * 1024,
-        start_new_session=True,
-    )
-    try:
-        yield process
-    finally:
-        process.stdin.close()
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+    read_fd, write_fd = os.pipe()
+    stdout = asyncio.StreamReader(limit=STREAM_LIMIT)
+    with (
+        os.fdopen(read_fd, "rb", buffering=0) as read_pipe,
+        os.fdopen(write_fd, "wb", buffering=0) as write_pipe,
+    ):
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(stdout), read_pipe
+        )
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=workspace,
+                env={**env, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"},
+                stdin=asyncio.subprocess.PIPE,
+                stdout=write_pipe,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            write_pipe.close()
             try:
-                os.killpg(process.pid, sig)
-            except ProcessLookupError:
-                pass
-            try:
-                async with asyncio.timeout(5 if sig == signal.SIGTERM else None):
-                    while await process.stdout.read(65536):
+                yield process, stdout
+            finally:
+                process.stdin.transport.abort()
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(process.pid, sig)
+                    except ProcessLookupError:
                         pass
-                    await process.wait()
-                break
-            except TimeoutError:
-                continue
+                    try:
+                        await asyncio.wait_for(process.wait(), STOP_TIMEOUT)
+                        break
+                    except TimeoutError:
+                        if sig == signal.SIGKILL:
+                            raise RuntimeError("Claude Code did not exit after SIGKILL") from None
+        finally:
+            transport.close()
 
 
 async def send_turn(process, text, turn_id):
@@ -87,9 +100,9 @@ async def send_turn(process, text, turn_id):
     await process.stdin.drain()
 
 
-async def events(process):
+async def events(stdout):
     try:
-        async for raw in process.stdout:
+        async for raw in stdout:
             event = json.loads(raw)
             if not isinstance(event, dict) or not isinstance(event.get("type"), str):
                 raise ValueError
@@ -120,6 +133,32 @@ def check_result(event):
         )
 
 
+def validate_session_id(session):
+    if session is not None:
+        try:
+            if str(UUID(session)) != session:
+                raise ValueError
+        except (AttributeError, TypeError, ValueError):
+            raise ValueError("Invalid Claude Code session ID") from None
+    return session
+
+
+def has_saved_transcript(home, session):
+    for path in home.glob(f"projects/*/{session}.jsonl"):
+        try:
+            with path.open("rb") as transcript:
+                for line in transcript:
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(record, dict) and record.get("type") in ("user", "assistant"):
+                        return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
 class ClaudeChat:
     def __init__(self, lab):
         self.lab = lab
@@ -144,21 +183,24 @@ class ClaudeChat:
     def accept_session(self, session):
         if session is None:
             return
-        try:
-            if str(UUID(session)) != session:
-                raise ValueError
-        except (AttributeError, TypeError, ValueError):
-            raise ValueError("Invalid Claude Code session ID") from None
+        validate_session_id(session)
         if self.session and session != self.session:
             raise ValueError("Claude Code returned a different researcher session")
+        self.session = session
         if not self.lab.state.get("chat_available"):
-            self.session = session
-            atomic_json(self.lab.thread_file, {"thread_id": session})
-            self.lab.state.update(thread_id=session, chat_available=True)
+            self.lab.state["chat_available"] = True
             self.lab.save()
             self.trace("connected")
 
-    async def turn(self, process, text, guidance, secrets):
+    def checkpoint_session(self):
+        if not self.session or self.lab.state.get("thread_id") == self.session:
+            return
+        if has_saved_transcript(self.home, self.session):
+            atomic_json(self.lab.thread_file, {"thread_id": self.session})
+            self.lab.state["thread_id"] = self.session
+            self.lab.save()
+
+    async def turn(self, process, stdout, text, guidance, secrets):
         self.turn_id = str(uuid4())
         self.guidance = guidance
         for item in guidance:
@@ -169,11 +211,13 @@ class ClaudeChat:
         )
         self.lab.save()
         self.trace("turn_started")
-        async for event in events(process):
+        async for event in events(stdout):
             kind = event["type"]
             if kind in ("assistant", "result"):
                 check_result(event)
             self.accept_session(event.get("session_id"))
+            if kind in ("user", "assistant", "result"):
+                self.checkpoint_session()
             if kind == "user" and event.get("uuid") == self.turn_id:
                 for item in guidance:
                     update_message(
@@ -202,7 +246,10 @@ class ClaudeChat:
                 return
 
     async def run(self, binary, env, prompt, *, continuous):
-        self.session = read_json(self.lab.thread_file, {}).get("thread_id")
+        self.home = Path(
+            env.get("CLAUDE_CONFIG_DIR") or Path(env.get("HOME") or Path.home()) / ".claude"
+        )
+        self.session = validate_session_id(read_json(self.lab.thread_file, {}).get("thread_id"))
         for item in conversation(self.lab.root):
             if item["role"] == "user" and item["status"] in ("delivery_pending", "delivered"):
                 update_message(self.lab.root, item, status="delivery_unknown")
@@ -223,7 +270,7 @@ class ClaudeChat:
                 env,
                 session=self.session,
                 tools="Bash,Read,Write,Edit,Glob,Grep",
-            ) as process:
+            ) as (process, stdout):
                 while True:
                     async with self.lab.lock:
                         self.lab.sync_round()
@@ -234,7 +281,7 @@ class ClaudeChat:
                     ]
                     guidance = "\n\n".join(item["text"] for item in queued)
                     text = f"{prompt}\n\nOperator guidance:\n{guidance}" if queued else prompt
-                    await self.turn(process, text, queued, secrets)
+                    await self.turn(process, stdout, text, queued, secrets)
                     if not continuous:
                         return
                     prompt = (
@@ -243,6 +290,7 @@ class ClaudeChat:
                     )
         finally:
             self.lab.state["chat_available"] = False
+            self.checkpoint_session()
             for item in self.guidance:
                 update_message(self.lab.root, item, status="delivery_unknown")
             self.lab.save()

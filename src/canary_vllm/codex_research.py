@@ -14,6 +14,7 @@ from aiohttp import web
 from .artifacts import atomic_json, read_json
 from .bundles import freeze_bundle, verified_bundle
 from .config import CODEX_MODEL, MODEL, ServingConfig, digest
+from .gpu_jobs import TERMINAL
 from .hardware import GPU_KINDS
 from .interaction import rejected
 from .note_format import validate_writeup
@@ -39,6 +40,10 @@ def codex_command(
     ]
 
 
+class ResearchResumeError(ValueError):
+    """An incompatible checkpoint must remain untouched."""
+
+
 class ResearchLab:
     def __init__(
         self,
@@ -50,8 +55,10 @@ class ResearchLab:
         *,
         auto_publish=True,
         codex_model=CODEX_MODEL,
+        scheduler="lsf",
     ):
         self.auto_publish = auto_publish
+        self.scheduler = scheduler
         self.codex_model = codex_model
         self.root, self.engine, self.session, self.policy, self.provenance = (
             root,
@@ -84,6 +91,77 @@ class ResearchLab:
         self.engine.on_status = self.gpu_status
         self.engine.on_progress = self.progress
         self.seen_bundles = set()
+
+    def resume_identity(self):
+        return {
+            "backend": "codex",
+            "model": self.codex_model,
+            "model_path": str(Path(self.engine.model_path).resolve()),
+            "workspace": str(self.workspace.resolve()),
+            "policy": self.policy.as_dict(),
+            "provenance": self.provenance,
+            "auto_publish": self.auto_publish,
+            "scheduler": self.scheduler,
+        }
+
+    def restore(self):
+        saved = read_json(self.root / "research.json", {})
+        if saved.get("continuous") or saved.get("status") not in {"stopped", "failed"}:
+            raise ResearchResumeError("Resume requires stopped or failed research without --loop")
+        if digest(saved.get("resume_identity")) != digest(self.resume_identity()):
+            raise ResearchResumeError(
+                "Saved research configuration differs from this run; resume needs the same model, "
+                "workspace, policy, scheduler, source commit and runtime versions"
+            )
+        thread = read_json(self.root / "codex-thread.json", {})
+        # codex-thread.json is written just before research.json records the thread.
+        saved.setdefault("thread_id", thread.get("thread_id"))
+        if not thread.get("thread_id") or thread["thread_id"] != saved.get("thread_id"):
+            raise ResearchResumeError("Saved researcher thread is missing or inconsistent")
+        if not (self.workspace / "candidate").is_dir():
+            raise ResearchResumeError("Saved candidate workspace is missing")
+        job = read_json(self.root / "gpu-job.json", {})
+        if job and job.get("status") not in TERMINAL:
+            raise ResearchResumeError(
+                "Previous GPU submission is unresolved; reconcile gpu-job.json with the scheduler first"
+            )
+        try:
+            self.baseline = validate_release(self.root, saved["baseline"], self.provenance)
+            self.round_id = saved["round"]
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            raise ResearchResumeError("Saved baseline or round is invalid") from exc
+        self.state = saved
+        self.state.update(status="starting", chat_available=False, gpu={"status": "unallocated"})
+        for key in (
+            "error",
+            "last_error",
+            "chat_error",
+            "warmup",
+            "current_release",
+            "trial_started_at",
+        ):
+            self.state.pop(key, None)
+        # Unfinished trials may retry; retain completed measurements and frozen candidates.
+        for item in self.state.get("trials", []):
+            cut_off = (
+                item.get("bundle_sha256")
+                and not item.get("finished")
+                and not item.get("breakthrough_note")
+                and item.get("decision") != "candidate frozen"
+            )
+            if item.get("decision") == "measuring" or (
+                cut_off and item.get("decision") != "failed"
+            ):
+                item.update(
+                    decision="interrupted",
+                    reason="Research stopped before this trial finished; it may be resubmitted",
+                )
+        self.seen_bundles = {
+            (t["baseline"], t["bundle_sha256"])
+            for t in self.state.get("trials", [])
+            if t.get("measured") and t.get("decision") != "interrupted"
+        }
+        self.state["resumed_at"] = time.time()
 
     def sync_round(self):
         if self.state.get("candidate") and rejected(self.root, self.state["candidate"]):
@@ -139,7 +217,7 @@ class ResearchLab:
     async def measure(self, release, *, split, index):
         return await self.engine.measure(release, split=split, index=index)
 
-    async def initialize(self):
+    async def initialize(self, *, resume=False):
         self.sync_round()
         self.write_baseline_context()
         record = await self.measure(self.baseline, split="baseline", index=0)
@@ -150,8 +228,8 @@ class ResearchLab:
             raise RuntimeError("Baseline failed all correctness smoke cases")
         self.state["trials"].append(
             {
-                "index": 0,
-                "direction": "Starting baseline",
+                "index": len(self.state["trials"]) if resume else 0,
+                "direction": "Resumed baseline" if resume else "Starting baseline",
                 "release": self.baseline["id"],
                 "metrics": record["metrics"],
                 "decision": "reference",
@@ -160,17 +238,17 @@ class ResearchLab:
         )
         atomic_json(self.workspace / "baseline-results.json", record)
         example = self.workspace / "candidate"
-        example.mkdir(exist_ok=True)
-        shutil.copytree(
-            self.workspace / "baselines" / self.baseline["id"], example, dirs_exist_ok=True
-        )
-        example.chmod(0o755)
-        for path in example.rglob("*"):
-            path.chmod(0o755 if path.is_dir() else 0o644)
-        self.state.update(round=self.round_id, baseline=self.baseline)
-        self.state.update(
-            status="researching", direction="Astra is choosing the first research direction"
-        )
+        if not resume:
+            example.mkdir(exist_ok=True)
+            shutil.copytree(
+                self.workspace / "baselines" / self.baseline["id"], example, dirs_exist_ok=True
+            )
+            example.chmod(0o755)
+            for path in example.rglob("*"):
+                path.chmod(0o755 if path.is_dir() else 0o644)
+        self.state.update(round=self.round_id, baseline=self.baseline, status="researching")
+        if not resume:
+            self.state["direction"] = "Astra is choosing the first research direction"
         self.save()
 
     def application(self):
@@ -353,6 +431,7 @@ class ResearchLab:
             "direction": body["direction"],
             "hypothesis": body["hypothesis"],
             "release": release["id"],
+            "bundle_sha256": identity,
             "config": release["config"],
             "decision": "measuring",
         }
@@ -373,6 +452,7 @@ class ResearchLab:
                 atomic_json(self.workspace / "baseline-results.json", control)
             candidate = await self.measure(release, split="validation", index=index)
             self.seen_bundles.add(trial_key)
+            item["measured"] = True
             a, b = control["metrics"], candidate["metrics"]
 
             def guards(control, candidate):
@@ -471,13 +551,6 @@ class ResearchLab:
                 item["confirmation_e2e_tps_gain"] = repeat_gain
                 if note:
                     item["breakthrough_note"] = note.name
-                    self.state["notes"] = (
-                        await asyncio.to_thread(publish_pending, self.root)
-                        if self.auto_publish
-                        else []
-                    )
-                    item["note_status"] = read_json(note)["status"]
-                    item["note_error"] = read_json(note).get("error")
             mailbox = candidate_path(self.root, trial_round)
             current_round = read_json(self.root / "optimization.json", {}).get("round", 1)
             if qualifies and current_round == trial_round and not mailbox.exists():
@@ -511,6 +584,14 @@ class ResearchLab:
                 atomic_json(self.root / "baseline-writeups.json", writeups)
                 self.state["candidate"] = frozen
                 item["decision"] = "candidate frozen"
+            # Freeze before awaiting publication so a stop cannot lose a qualifying candidate.
+            if item.get("breakthrough_note"):
+                self.state["notes"] = (
+                    await asyncio.to_thread(publish_pending, self.root) if self.auto_publish else []
+                )
+                note = self.root / "notes-outbox" / item["breakthrough_note"]
+                item["note_status"] = read_json(note)["status"]
+                item["note_error"] = read_json(note).get("error")
             result = {
                 **item,
                 "candidate_frozen": self.state["candidate"] is not None,
@@ -520,6 +601,7 @@ class ResearchLab:
                 "candidate_correctness": candidate["correctness"],
             }
             atomic_json(self.workspace / f"result-{index}.json", result)
+            item["finished"] = True  # persisted by the finally save
             return result
         except Exception as exc:
             item.update(decision="failed", reason=f"{type(exc).__name__}: {exc}")
@@ -544,6 +626,7 @@ async def run_codex_research(
     auto_publish=True,
     codex_model=CODEX_MODEL,
     runtime="lsf",
+    resume=False,
 ):
     if not shutil.which(binary):
         raise RuntimeError(
@@ -572,12 +655,19 @@ async def run_codex_research(
         provenance,
         auto_publish=auto_publish,
         codex_model=codex_model,
+        scheduler=runtime,
     )
+    if resume:
+        lab.restore()
+    lab.state["resume_identity"] = lab.resume_identity()
+    if resume:
+        lab.save()  # publish "starting" so watchers stop seeing the checkpoint's "stopped"
     if continuous:
         while not (root / "optimization.json").exists():
             await asyncio.sleep(1)
-    await lab.initialize()
-    runner = web.AppRunner(lab.application())
+    await lab.initialize(resume=resume)
+    # Short timeout: in-flight lab calls are long GPU waits, so cancel them on shutdown.
+    runner = web.AppRunner(lab.application(), shutdown_timeout=5)
     await runner.setup()
     site = web.TCPSite(runner, "localhost", 0)
     await site.start()
@@ -679,6 +769,14 @@ validation, and revalidate it against the new baseline before the next handoff. 
 in research-notes.md so a continuation can resume your work immediately.
 If no valid win is found, report the real result. Never fabricate measurements or special-case the benchmark.
 """
+    if resume:
+        prompt = (
+            "Resume your saved research. Read research-notes.md, existing candidate files, "
+            "and lab_client status before acting. Preserve previous findings and pending "
+            "approvals; the baseline has been remeasured. candidate/ holds your saved edits, "
+            "not a fresh baseline copy, and you may keep your earlier research direction; "
+            "the original instructions follow.\n\n" + prompt
+        )
     (lab.workspace / "RESEARCH_TASK.md").write_text(prompt)
     env = {
         **os.environ,
@@ -690,6 +788,7 @@ If no valid win is found, report the real result. Never fabricate measurements o
         "TMPDIR": str(scratch),
         "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
     }
+    final_status = "stopped"
     try:
         from .codex_chat import CodexChat
 
@@ -706,15 +805,23 @@ If no valid win is found, report the real result. Never fabricate measurements o
                 lab.save()
                 await asyncio.sleep(10)
     except Exception as exc:
-        lab.state.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+        final_status = "failed"
+        lab.state["error"] = f"{type(exc).__name__}: {exc}"
         raise
     finally:
-        await engine.stop()
-        await runner.cleanup()
-        if continuous and lab.state.get("status") != "failed":
-            lab.state["status"] = "stopped"
-        lab.save()
-        atomic_json(
-            root / "research-complete.json",
-            {"status": lab.state["status"], "model": lab.codex_model, "time": time.time()},
-        )
+        try:
+            # Cancel lab handlers first so a trial cut off by the stop ends as cancelled
+            # (interrupted on resume), not as a failed GPU job after engine.stop() kills it.
+            await runner.cleanup()
+        finally:
+            try:
+                # An abandoned trial handler may still be inside its own engine.stop(); wait for it.
+                async with lab.lock:
+                    await engine.stop()
+            finally:
+                lab.state.update(status=final_status, chat_available=False)
+                lab.save()
+                atomic_json(
+                    root / "research-complete.json",
+                    {"status": lab.state["status"], "model": lab.codex_model, "time": time.time()},
+                )

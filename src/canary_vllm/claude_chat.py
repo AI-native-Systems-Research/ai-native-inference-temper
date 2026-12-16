@@ -8,14 +8,22 @@ import os
 import signal
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from .artifacts import atomic_json, read_json
 from .interaction import conversation, message, update_message
 
 
+def add_research_backend_options(parser):
+    parser.add_argument("--research-backend", choices=("codex", "claude-code"), default="codex")
+    parser.add_argument("--claude-binary", default="claude")
+    parser.add_argument("--claude-model", help="Exact provider model for Claude Code")
+    parser.add_argument("--claude-home", type=Path, help="Private Claude Code session directory")
+
+
 @asynccontextmanager
-async def claude_process(binary, model, workspace, env, *, tools, session=None):
+async def claude_process(binary, model, workspace, env, *, tools, session=None, persist=True):
     command = [
         binary,
         "--bare",
@@ -42,6 +50,8 @@ async def claude_process(binary, model, workspace, env, *, tools, session=None):
     ]
     if session:
         command += ["--resume", session]
+    if not persist:
+        command.append("--no-session-persistence")
     process = await asyncio.create_subprocess_exec(
         *command,
         cwd=workspace,
@@ -84,7 +94,7 @@ async def events(process):
             if not isinstance(event, dict) or not isinstance(event.get("type"), str):
                 raise ValueError
             yield event
-    except (ValueError, UnicodeError):
+    except ValueError:
         raise ValueError("Malformed Claude Code event") from None
     raise ConnectionError("Claude Code disconnected before completing the turn")
 
@@ -99,7 +109,7 @@ def content_blocks(event):
 
 def check_result(event):
     if event.get("error") in ("rate_limit", "server_error", "overloaded") or event.get(
-        "status_code"
+        "api_error_status"
     ) in (429, 500, 502, 503, 504, 529):
         raise ConnectionError("Claude Code provider temporarily unavailable")
     if event.get("error") or (

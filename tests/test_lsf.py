@@ -5,6 +5,34 @@ from pathlib import Path
 import pytest
 
 
+def test_claude_options_are_confined_to_the_lsf_research_role(tmp_path):
+    import runpy
+
+    render = runpy.run_path(str(Path(__file__).resolve().parents[1] / "lsf/submit.py"))["render"]
+    for role in ("research", "production", "workload"):
+        script = render(
+            tmp_path,
+            tmp_path / "run",
+            tmp_path / "env",
+            "commit",
+            role,
+            "a100-80gb",
+            "/codex",
+            "/model",
+            codex_home="/codex-home",
+            research_backend="claude-code",
+            claude_binary="/tools/claude",
+            claude_model="provider/model",
+            claude_home=tmp_path / "private home",
+            env_setup=tmp_path / "private setup.sh" if role == "research" else None,
+        )
+        assert ("--research-backend claude-code" in script) == (role == "research")
+        assert ("--claude-model provider/model" in script) == (role == "research")
+        assert ("private home" in script) == (role == "research")
+        assert "/codex-home" not in script
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+
 @pytest.mark.parametrize("host", ["cpu-001", "worker.team.example", "x"])
 def test_operator_workload_host_does_not_require_a_site_prefix(host):
     import runpy

@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from canary_vllm.artifacts import atomic_json, read_json
-from canary_vllm.claude_chat import ClaudeChat
+from canary_vllm.claude_chat import ClaudeChat, check_result
 from canary_vllm.interaction import conversation, message, update_message
 
 SESSION_ID = "3afae175-d257-4e53-9e98-c9a49c31b8ed"
@@ -38,6 +38,13 @@ for line in sys.stdin:
     send("assistant", message={"content": [{"type": "text", "text": "Saw fake-secret"}]})
     send("result", subtype="success", is_error=False)
 """
+
+
+def test_claude_result_without_assistant_error_retains_retryable_status():
+    with pytest.raises(ConnectionError):
+        check_result(
+            {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429}
+        )
 
 
 @pytest.fixture

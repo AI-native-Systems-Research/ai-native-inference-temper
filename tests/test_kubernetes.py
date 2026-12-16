@@ -318,6 +318,67 @@ def test_submission_starts_production_then_cpu_research_after_ready_workload(mon
     assert [role for role in roles if role] == ["workload", "a", "b", "production", "research"]
 
 
+@pytest.mark.parametrize("probe_status", ["succeeded", "failed", "replaced"])
+def test_claude_probe_gates_gpu_submission_and_confines_credentials(monkeypatch, probe_status):
+    module = launcher()
+    args = options(
+        research_backend="claude-code",
+        claude_model="glm-model",
+        claude_secret="provider-secret",
+        claude_binary="/canary/bin/claude",
+        codex_secret=None,
+    )
+    docs = module.manifests(args)
+    for document in docs:
+        if document["kind"] not in ("Job", "StatefulSet"):
+            continue
+        role = document["metadata"]["labels"]["canary-role"]
+        pod = document["spec"]["template"]["spec"]
+        app = pod["containers"][0]
+        assert "OPENAI_API_KEY" not in json.dumps(app["env"])
+        has_claude_creds = "provider-secret" in json.dumps(app["env"])
+        assert has_claude_creds == (role in {"research-preflight", "research"})
+        if has_claude_creds:
+            assert "/canary/bin/claude" in app["command"] and "glm-model" in app["command"]
+            assert "nvidia.com/gpu" not in app["resources"]["limits"]
+        if role == "research-preflight":
+            assert pod["automountServiceAccountToken"] is False
+    monkeypatch.setattr(module, "preflight", lambda args: None)
+    roles = []
+
+    def oc(namespace, *command, input=None):
+        if command[0] == "create":
+            item = json.loads(input)
+            item["metadata"]["uid"] = "test-uid"
+            if role := item["metadata"]["labels"].get("canary-role"):
+                roles.append(role)
+            return json.dumps(item)
+        if command[:2] == ("get", "job"):
+            assert command[2].endswith("-research-preflight")
+            return json.dumps(
+                {
+                    "metadata": {"uid": "other-uid" if probe_status == "replaced" else "test-uid"},
+                    "status": {probe_status: 1},
+                }
+            )
+        assert command[0] == "exec"
+        return '{"status": "waiting"}'
+
+    monkeypatch.setattr(module, "oc", oc)
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout='{"status": "waiting"}'),
+    )
+    if probe_status == "succeeded":
+        module.create(args, docs)
+        assert roles == ["research-preflight", "workload", "a", "b", "production", "research"]
+    else:
+        with pytest.raises(RuntimeError, match="no serving GPUs were requested"):
+            module.create(args, docs)
+        assert roles == ["research-preflight"]
+
+
 def test_atomic_run_owner_prevents_concurrent_submission(monkeypatch):
     module = launcher()
     monkeypatch.setattr(module, "preflight", lambda args: None)

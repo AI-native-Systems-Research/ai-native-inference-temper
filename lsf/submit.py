@@ -13,8 +13,9 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canary_vllm.claude_chat import add_research_backend_options
 from canary_vllm.config import CODEX_MODEL, MODEL_PATH, Policy
-from canary_vllm.gpu_jobs import reservation_directive
+from canary_vllm.gpu_jobs import reservation_directive, submission_environment
 from canary_vllm.hardware import GPU_KINDS, gpu_kind, gpu_request
 
 
@@ -48,6 +49,10 @@ def render(
     workload_reservation=None,
     auto_publish=True,
     notes_remote=None,
+    research_backend="codex",
+    claude_binary="claude",
+    claude_model=None,
+    claude_home=None,
 ):
     kind = gpu_kind(research_gpu)
     reservation_line = reservation_directive(reservation)
@@ -85,14 +90,26 @@ def render(
     if role == "production":
         args += ["--host", "", "--port", "8765", "--keep-serving"]
     elif role == "research":
-        args += ["--codex-binary", codex_binary, "--codex-model", codex_model]
+        if research_backend == "claude-code":
+            args += [
+                "--research-backend",
+                "claude-code",
+                "--claude-binary",
+                claude_binary,
+                "--claude-model",
+                claude_model,
+            ]
+            if claude_home:
+                args += ["--claude-home", str(claude_home)]
+        else:
+            args += ["--codex-binary", codex_binary, "--codex-model", codex_model]
         if reservation:
             args += ["--reservation", reservation]
         if notes_remote:
             args += ["--notes-remote", notes_remote]
         if not auto_publish:
             args += ["--no-auto-publish"]
-    codex_home = codex_home if role == "research" else None
+    codex_home = codex_home if role == "research" and research_backend == "codex" else None
     auth_home = f"export CODEX_HOME={shlex.quote(str(codex_home))}\n" if codex_home else ""
     setup = f"source {shlex.quote(str(env_setup))}\n" if env_setup else ""
     launch = "exec " + shlex.join(args)
@@ -191,6 +208,7 @@ def main():
     )
     p.add_argument("--codex-binary", default="codex")
     p.add_argument("--codex-model", default=CODEX_MODEL, help="Model for the Codex researcher")
+    add_research_backend_options(p)
     p.add_argument(
         "--codex-home",
         type=Path,
@@ -230,6 +248,11 @@ def main():
         help="Seed from the verified deployed winner of a completed run",
     )
     args = p.parse_args()
+    claude = args.research_backend == "claude-code"
+    if claude and not (args.claude_model and args.research_env_setup):
+        p.error("Claude Code requires --claude-model and a private --research-env-setup")
+    if claude and args.claude_home:
+        args.claude_home = args.claude_home.expanduser().resolve()
     Policy(live_rps=args.live_rps).validate_live()
     for name in ("research_env_setup", "workload_env_setup"):
         path = getattr(args, name)
@@ -288,17 +311,35 @@ def main():
         cwd=repo,
         check=True,
     )
-    binary = shutil.which(args.codex_binary)
-    if not binary:
+    binary = args.codex_binary if claude else shutil.which(args.codex_binary)
+    if not claude and not binary:
         p.error(
             "Codex is not installed/in PATH on LSF. Install the official CLI in your shared Python environment and authenticate first."
         )
-    auth_env = {**os.environ}
-    if args.codex_home:
+    auth_env = submission_environment() if claude else dict(os.environ)
+    if not claude and args.codex_home:
         args.codex_home = args.codex_home.resolve()
         auth_env["CODEX_HOME"] = str(args.codex_home)
     auth_command = [binary, "login", "status"]
-    if args.research_env_setup:
+    if claude:
+        auth_env.update(
+            PYTHONPATH=str(repo / "src"), PATH=f"{args.env / 'bin'}:{os.environ.get('PATH', '')}"
+        )
+        auth_command = [
+            "bash",
+            "-c",
+            'set -euo pipefail; source "$1"; shift; exec "$@"',
+            "canary-auth",
+            str(args.research_env_setup),
+            str(args.env / "bin/python"),
+            "-m",
+            "canary_vllm.claude_preflight",
+            "--binary",
+            args.claude_binary,
+            "--model",
+            args.claude_model,
+        ]
+    elif args.research_env_setup:
         auth_env["PYTHONPATH"] = str(repo / "src")
         auth_command = [
             "bash",
@@ -316,7 +357,7 @@ def main():
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=True,
-        timeout=120,
+        timeout=135 if claude else 120,
     )
     if args.baseline_from:
         from canary_vllm.engine import runtime
@@ -363,6 +404,10 @@ def main():
                 opencode_binary=args.opencode_binary.resolve(),
                 workload_host=workload_host,
                 codex_model=args.codex_model,
+                research_backend=args.research_backend,
+                claude_binary=args.claude_binary,
+                claude_model=args.claude_model,
+                claude_home=args.claude_home,
                 env_setup=args.research_env_setup
                 if role == "research"
                 else args.workload_env_setup

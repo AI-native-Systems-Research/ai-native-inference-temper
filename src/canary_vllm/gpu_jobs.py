@@ -34,15 +34,8 @@ class ResearchScheduler(Protocol):
     def cancel(self, job: int | str) -> str | None: ...
 
 
-def submit_script(script: Path, receipt: Path) -> int:
-    # Persist intent first. An ambiguous submission must never be blindly retried.
-    if receipt.exists():
-        old = read_json(receipt, {})
-        if old.get("job_id"):
-            return int(old["job_id"])
-        raise RuntimeError(f"Submission needs reconciliation before retry: {receipt}")
-    atomic_json(receipt, {"status": "submitting", "script": str(script), "time": time.time()})
-    env = {
+def submission_environment():
+    return {
         k: v
         for k, v in os.environ.items()
         if k
@@ -57,9 +50,24 @@ def submit_script(script: Path, receipt: Path) -> int:
         }
         and not k.startswith(("ANTHROPIC_", "CLAUDE_CODE_"))
     }
+
+
+def submit_script(script: Path, receipt: Path) -> int:
+    # Persist intent first. An ambiguous submission must never be blindly retried.
+    if receipt.exists():
+        old = read_json(receipt, {})
+        if old.get("job_id"):
+            return int(old["job_id"])
+        raise RuntimeError(f"Submission needs reconciliation before retry: {receipt}")
+    atomic_json(receipt, {"status": "submitting", "script": str(script), "time": time.time()})
     with script.open() as file:
         result = subprocess.run(
-            ["bsub"], stdin=file, env=env, text=True, capture_output=True, timeout=30
+            ["bsub"],
+            stdin=file,
+            env=submission_environment(),
+            text=True,
+            capture_output=True,
+            timeout=30,
         )
     match = re.search(r"Job <(\d+)>", result.stdout)
     if not match:

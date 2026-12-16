@@ -650,11 +650,14 @@ async def run_codex_research(
 ):
     if backend == "claude-code" and not claude_model:
         raise ValueError("Claude Code requires an explicit model")
-    if not shutil.which(binary):
+    executable = shutil.which(binary)
+    if not executable:
         raise RuntimeError(
             f"The {backend} CLI is not installed on this execution host. "
             "Install it and authenticate before submitting the research job."
         )
+    if backend == "claude-code":
+        binary = str(Path(executable).resolve())
     if not shutil.which("git"):
         raise RuntimeError(
             "Git must be installed in the CPU research runtime before GPU experiments"

@@ -17,6 +17,7 @@ from aiohttp import web
 
 from .api import application
 from .artifacts import Journal, RunLock, atomic_json, read_json
+from .claude_chat import add_research_backend_options
 from .codex_research import CODEX_MODEL, run_codex_research
 from .config import MODEL_PATH, Policy
 from .engine import (
@@ -101,12 +102,7 @@ def parser():
     p.add_argument("--codex-binary", default="codex")
     p.add_argument("--resume", action="store_true", help="Resume stopped standalone research")
     p.add_argument("--codex-model", default=CODEX_MODEL, help="Model for the Codex researcher")
-    p.add_argument("--research-backend", choices=("codex", "claude-code"), default="codex")
-    p.add_argument("--claude-binary", default="claude")
-    p.add_argument("--claude-model", help="Exact provider model for Claude Code")
-    p.add_argument(
-        "--claude-home", type=Path, help="Private Claude Code configuration/session directory"
-    )
+    add_research_backend_options(p)
     p.add_argument(
         "--no-auto-publish",
         dest="auto_publish",

@@ -10,7 +10,7 @@ from canary_vllm.codex_research import ResearchLab, ResearchResumeError
 from canary_vllm.config import Policy
 
 
-def checkpoint(root):
+def checkpoint(root, **settings):
     engine = SimpleNamespace(gpu="a100-80gb", model_path="/model")
     provenance = {
         "source_commit": "test",
@@ -18,7 +18,7 @@ def checkpoint(root):
         "gpu_kind": engine.gpu,
         "runtime": {"vllm": "test"},
     }
-    lab = ResearchLab(root, engine, None, Policy(), provenance)
+    lab = ResearchLab(root, engine, None, Policy(), provenance, **settings)
     candidate = lab.workspace / "candidate"
     candidate.mkdir()
     (candidate / "launch.sh").write_text("my optimization")
@@ -59,7 +59,7 @@ def checkpoint(root):
             },
         ],
     )
-    atomic_json(root / "codex-thread.json", {"thread_id": "saved-thread"})
+    atomic_json(lab.thread_file, {"thread_id": "saved-thread"})
     lab.save()
     return lab
 
@@ -90,12 +90,16 @@ async def test_resume_preserves_candidate_and_history(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "change", ["model", "thread", "workspace", "running", "baseline", "gpu", "scheduler", "loop"]
+    "change",
+    ["model", "thread", "workspace", "running", "baseline", "gpu", "scheduler", "loop", "backend"],
 )
 def test_incompatible_resume_does_not_modify_checkpoint(tmp_path, change):
     lab = checkpoint(tmp_path)
     if change == "model":
         lab.codex_model = "different-model"
+    elif change == "backend":
+        lab.backend = "claude-code"
+        lab.claude_model = lab.codex_model
     elif change == "thread":
         atomic_json(tmp_path / "codex-thread.json", {"thread_id": "other"})
     elif change == "scheduler":
@@ -211,6 +215,45 @@ def test_resume_adopts_thread_written_before_state(tmp_path):
     atomic_json(tmp_path / "research.json", state)
     lab.restore()
     assert lab.state["thread_id"] == "saved-thread"
+
+
+def test_resume_uses_the_claude_session_and_configured_home(tmp_path):
+    lab = checkpoint(
+        tmp_path,
+        backend="claude-code",
+        claude_model="provider-model",
+        claude_home=tmp_path / "home",
+    )
+    lab.restore()
+    assert lab.state["backend"] == "claude-code"
+    assert lab.state["thread_id"] == "saved-thread"
+    lab.claude_home = tmp_path / "other"
+    with pytest.raises(ResearchResumeError, match="configuration differs"):
+        lab.restore()
+
+
+async def test_claude_cli_prefers_explicit_home_and_reports_selected_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "inherited"))
+    fake_research_host(monkeypatch, RuntimeError("simulated failure"))
+    args = parser().parse_args(
+        [
+            "research",
+            "--run-dir",
+            str(tmp_path),
+            "--research-backend",
+            "claude-code",
+            "--claude-model",
+            "provider-model",
+            "--claude-home",
+            str(tmp_path / "explicit"),
+        ]
+    )
+    from canary_vllm.cli import run_codex_research
+
+    with pytest.raises(RuntimeError, match="simulated failure"):
+        await standalone_research(args)
+    assert run_codex_research.await_args.kwargs["claude_home"] == tmp_path / "explicit"
+    assert read_json(tmp_path / "research-complete.json")["model"] == "provider-model"
 
 
 async def test_resume_flag_rejected_outside_research(tmp_path):

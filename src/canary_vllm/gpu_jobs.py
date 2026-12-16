@@ -49,11 +49,13 @@ def submit_script(script: Path, receipt: Path) -> int:
         not in {
             "CUDA_VISIBLE_DEVICES",
             "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
             "OPENAI_API_KEY",
             "CANARY_GATEWAY_API_KEY",
             "CANARY_LAB_URL",
             "CANARY_LAB_TOKEN",
         }
+        and not k.startswith(("ANTHROPIC_", "CLAUDE_CODE_"))
     }
     with script.open() as file:
         result = subprocess.run(

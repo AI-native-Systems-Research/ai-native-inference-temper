@@ -967,9 +967,10 @@ class Controller:
                         "Candidate rejected. Both GPUs serve the baseline while Astra explores another idea.",
                     )
                 research = read_json(self.journal.root / "research.json", {})
-                if research.get("status") in ("failed", "no_win"):
+                if research.get("status") in ("failed", "stopped", "no_win"):
                     raise Inconclusive(
-                        research.get("error", "Research completed without a qualifying candidate")
+                        research.get("error")
+                        or f"Research {research['status']} without a qualifying candidate"
                     )
                 await asyncio.sleep(1)
             if not self.candidate:

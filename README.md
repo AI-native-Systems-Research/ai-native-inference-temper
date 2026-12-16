@@ -58,6 +58,8 @@ All paths, projects, images, device selectors, SSH hosts and credential sources 
 
 The LSF run browser uses explicit `--ssh-host`, `--lsf-runs` and optional `--lsf-python`; it has no deployment-specific SSH alias or storage default. See [LSF deployment](docs/deployment.md) and [OpenShift deployment](docs/kubernetes.md).
 
+`canary-vllm research --resume --run-dir <existing-run>` resumes a stopped or failed standalone researcher in a CPU job with its original configuration and saved session/workspace. It remeasures the baseline and preserves edits, findings, and approvals. Fresh runs need a new directory; `--loop`, production restart, and abrupt-kill recovery are unsupported.
+
 ## Recording and benchmark integration
 
 Real traffic comes from OpenCode agents working on pinned SWE-bench Verified tasks. Official repository tests determine solved status, independently of agent exit status or server speed. The native runtime gives agents and graders separate ephemeral checkouts; only patches, configuration, logs and reports persist.

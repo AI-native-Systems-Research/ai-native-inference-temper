@@ -99,6 +99,7 @@ def parser():
     )
     p.add_argument("--static-dir")
     p.add_argument("--codex-binary", default="codex")
+    p.add_argument("--resume", action="store_true", help="Resume stopped standalone research")
     p.add_argument("--codex-model", default=CODEX_MODEL, help="Model for the Codex researcher")
     p.add_argument(
         "--no-auto-publish",
@@ -449,10 +450,28 @@ async def standalone_research(args):
     if args.notes_remote:
         os.environ["CANARY_NOTES_REMOTE"] = args.notes_remote
     root = args.run_dir.resolve()
+    if args.resume and args.loop:
+        raise RuntimeError("--resume is not supported with --loop")
     lock = RunLock(root, "research")
-    if (root / "research.json").exists():
+    state = read_json(root / "research.json", None)
+    threaded = (state or {}).get("thread_id") or (root / "codex-thread.json").exists()
+    if not args.resume and any(
+        (root / name).exists()
+        for name in (
+            "research.json",
+            "codex-thread.json",
+            "research-workspace",
+            "research-complete.json",
+        )
+    ):
         lock.close()
         raise RuntimeError("Research state already exists; use a new run directory")
+    if args.resume and (state is None or not threaded):
+        lock.close()
+        raise RuntimeError("No saved research to resume")
+    checkpoint = state if args.resume else None
+    if args.resume:
+        (root / "research-complete.json").unlink(missing_ok=True)
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -497,21 +516,37 @@ async def standalone_research(args):
                     continuous=args.loop,
                     auto_publish=args.auto_publish,
                     runtime=args.runtime,
+                    resume=args.resume,
                 )
             finally:
                 await engine.stop()
     except BaseException as exc:
         state = read_json(root / "research.json", {})
+        if checkpoint is not None and state == checkpoint:
+            # Failed before the resumed lab saved anything: keep the checkpoint and its original error.
+            atomic_json(
+                root / "research-complete.json",
+                {
+                    "status": "stopped" if isinstance(exc, asyncio.CancelledError) else "failed",
+                    "error": f"Resume failed: {type(exc).__name__}: {exc}",
+                    "model": args.codex_model,
+                    "time": time.time(),
+                },
+            )
+            raise
+        stopped = isinstance(exc, asyncio.CancelledError)
         state.update(
-            status="failed",
-            error=f"{type(exc).__name__}: {exc}",
+            status="stopped" if stopped else "failed",
+            error="Research stopped by operator signal"
+            if stopped
+            else f"{type(exc).__name__}: {exc}",
             model=args.codex_model,
             updated_at=time.time(),
         )
         atomic_json(root / "research.json", state)
         atomic_json(
             root / "research-complete.json",
-            {"status": "failed", "model": args.codex_model, "time": time.time()},
+            {"status": state["status"], "model": args.codex_model, "time": time.time()},
         )
         raise
     finally:
@@ -520,6 +555,8 @@ async def standalone_research(args):
 
 
 async def main_async(args):
+    if args.resume and args.command != "research":
+        raise SystemExit("--resume only applies to the research command")
     if args.notes_remote:
         os.environ["CANARY_NOTES_REMOTE"] = args.notes_remote
     if args.command == "hub":

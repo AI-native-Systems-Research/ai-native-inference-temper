@@ -1,4 +1,5 @@
 import ast
+import asyncio
 import copy
 import json
 import re
@@ -77,12 +78,12 @@ def research_lab(tmp_path, auto_publish, request):
     )
 
 
-@pytest.mark.parametrize("auto_publish", [False, True])
+@pytest.mark.parametrize("auto_publish,cancel", [(False, False), (True, False), (True, True)])
 async def test_trial_retains_local_notes_with_optional_publication(
-    research_lab, monkeypatch, auto_publish
+    research_lab, monkeypatch, auto_publish, cancel
 ):
     lab = research_lab
-    publisher = Mock(return_value=[])
+    publisher = Mock(return_value=[], side_effect=asyncio.CancelledError if cancel else None)
     monkeypatch.setattr("canary_vllm.codex_research.publish_pending", publisher)
     source = lab.workspace / "candidate"
     source.mkdir()
@@ -101,7 +102,7 @@ async def test_trial_retains_local_notes_with_optional_publication(
         }
 
     lab.engine.measure = AsyncMock(side_effect=measure)
-    result = await lab.trial(
+    trial = lab.trial(
         {
             "candidate": str(source),
             "direction": "test",
@@ -109,6 +110,14 @@ async def test_trial_retains_local_notes_with_optional_publication(
             "writeup": evidence()["writeup"],
         }
     )
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await trial
+        assert lab.state["candidate"] is not None
+        assert lab.state["trials"][-1]["decision"] == "candidate frozen"
+        assert lab.state["trials"][-1]["breakthrough_note"]
+        return
+    result = await trial
     assert lab.engine.measure.await_count == 4
     assert result["candidate_frozen"]
     assert result["note_status"] == "pending"
